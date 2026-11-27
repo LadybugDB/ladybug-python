@@ -50,12 +50,12 @@ class Database:
             will be created in memory.
 
         buffer_pool_size : int, optional
-            The maximum size of buffer pool in bytes. If None (default), the
-            engine default (~80% of system memory) is used.
+            The maximum size of buffer pool in bytes. If None (default) or 0,
+            the engine default (~80% of system memory) is used.
 
         max_num_threads : int, optional
             The maximum number of threads to use for executing queries. If None
-            (default), the engine default is used.
+            (default) or 0, the engine default is used.
 
         compression : bool, optional
             Enable database compression. If None (default), the engine default

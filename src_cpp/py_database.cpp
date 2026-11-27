@@ -62,10 +62,11 @@ PyDatabase::PyDatabase(const std::string& databasePath, std::optional<uint64_t> 
     // Start from the engine defaults and only apply explicitly set settings,
     // so engine-side default changes propagate automatically.
     auto systemConfig = SystemConfig();
-    if (bufferPoolSize.has_value()) {
+    // The SystemConfig constructor reads 0 as "use the default"; assigning it here would store 0.
+    if (bufferPoolSize.has_value() && bufferPoolSize.value() != 0) {
         systemConfig.bufferPoolSize = bufferPoolSize.value();
     }
-    if (maxNumThreads.has_value()) {
+    if (maxNumThreads.has_value() && maxNumThreads.value() != 0) {
         systemConfig.maxNumThreads = maxNumThreads.value();
     }
     if (compression.has_value()) {
