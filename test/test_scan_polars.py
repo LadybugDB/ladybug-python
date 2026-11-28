@@ -175,3 +175,13 @@ def test_scan_from_df_docs_example(conn_db_empty: ConnDB):
     df = pl.DataFrame({"name": ["Adam", "Karissa", "Zhang"], "age": [30, 40, 50]})
 
     conn.execute("COPY Person FROM df")
+
+
+def test_polars_scan_after_value_set(conn_db_empty: ConnDB) -> None:
+    conn, _ = conn_db_empty
+    df = pl.DataFrame({"a": [0] * 10})
+    query = "LOAD FROM $df RETURN sum(a)"
+
+    assert conn.execute(query, {"df": df}).get_all() == [[0]]
+    df[0, "a"] = 7
+    assert conn.execute(query, {"df": df}).get_all() == [[7]]

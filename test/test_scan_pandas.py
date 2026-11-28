@@ -940,3 +940,14 @@ def test_copy_from_datetime_none(conn_db_empty: ConnDB) -> None:
     assert row2[0] == 2
     assert row2[1] is None
     assert not result.has_next()
+
+
+def test_scan_pandas_after_column_replaced(conn_db_empty: ConnDB) -> None:
+    conn, _ = conn_db_empty
+    df = pd.DataFrame({"a": np.arange(10, dtype=np.int64), "s": ["x"] * 10})
+    query = "LOAD FROM $df RETURN sum(a), min(s)"
+
+    assert conn.execute(query, {"df": df}).get_all() == [[45, "x"]]
+    df["a"] = np.arange(10, dtype=np.int64) * 10
+    df["s"] = ["y"] * 10
+    assert conn.execute(query, {"df": df}).get_all() == [[450, "y"]]

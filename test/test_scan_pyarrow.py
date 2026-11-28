@@ -333,3 +333,20 @@ def test_arrow_node_and_arrow_rel_with_filtering_query(conn_db_empty: ConnDB) ->
 
     conn.drop_arrow_table("knows_arrow_mix")
     conn.drop_arrow_table("people_arrow_mix")
+
+
+def test_pyarrow_scan_statements_are_not_cached(conn_db_empty: ConnDB) -> None:
+    conn, _ = conn_db_empty
+    conn.execute("CREATE NODE TABLE scanned(id SERIAL PRIMARY KEY, v INT64)")
+
+    for start in (0, 10, 20):
+        tab = pa.table({"v": pa.array(range(start, start + 10), type=pa.int64())})
+        conn.execute("COPY scanned FROM $tab", {"tab": tab})
+        result = conn.execute(
+            "LOAD FROM $tab WHERE v >= $low RETURN count(*)",
+            {"tab": tab, "low": start + 5},
+        )
+        assert result.get_all() == [[5]]
+
+    assert conn.execute("MATCH (s:scanned) RETURN count(*)").get_all() == [[30]]
+    assert conn._pybind_implicit_prepared_cache == {}

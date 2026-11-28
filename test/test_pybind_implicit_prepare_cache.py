@@ -241,3 +241,134 @@ def test_pybind_implicit_prepare_segregates_struct_list_by_int_width(
 
     # int8 -> uint8 -> uint8 (reuse) -> int16 : 3 prepared statements.
     assert len(fake_pybind_connection.prepare_calls) == 3
+
+
+def test_pybind_implicit_prepare_does_not_cache_scanned_objects(
+    fake_pybind_connection: _FakePybindConnection,
+) -> None:
+    pa = pytest.importorskip("pyarrow")
+    conn = lb.Connection(_FakeDatabase())
+
+    for start in (0, 10):
+        table = pa.table({"id": list(range(start, start + 10))})
+        conn.execute("COPY person FROM $rows", {"rows": table})
+
+    assert len(fake_pybind_connection.prepare_calls) == 2
+    assert conn._pybind_implicit_prepared_cache == {}
+
+
+def test_pybind_implicit_prepare_does_not_cache_nested_scanned_objects(
+    fake_pybind_connection: _FakePybindConnection,
+) -> None:
+    pa = pytest.importorskip("pyarrow")
+    conn = lb.Connection(_FakeDatabase())
+
+    for start in (0, 10):
+        table = pa.table({"id": list(range(start, start + 10))})
+        conn.execute("RETURN $x", {"x": {"rows": [table]}})
+
+    assert len(fake_pybind_connection.prepare_calls) == 2
+    assert conn._pybind_implicit_prepared_cache == {}
+
+
+@pytest.mark.parametrize("outcome", ["returns", "raises"])
+def test_pybind_uncached_statement_is_destroyed_under_the_cache_lock(
+    fake_pybind_connection: _FakePybindConnection,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    pa = pytest.importorskip("pyarrow")
+    conn = lb.Connection(_FakeDatabase())
+    lock_held_at_destroy: list[bool] = []
+
+    class _TrackedStatement:
+        def __del__(self) -> None:
+            lock_held_at_destroy.append(conn._prepared_cache_lock._is_owned())
+
+    def execute(*args: object) -> _FakeResult:
+        # A traceback would keep the statement alive through this frame.
+        del args
+        if outcome == "raises":
+            msg = "execute failed"
+            raise RuntimeError(msg)
+        return _FakeResult()
+
+    monkeypatch.setattr(
+        fake_pybind_connection, "prepare", lambda *_: _TrackedStatement()
+    )
+    monkeypatch.setattr(fake_pybind_connection, "execute", execute)
+
+    parameters = {"rows": pa.table({"id": [1]})}
+    if outcome == "raises":
+        with pytest.raises(RuntimeError, match="execute failed"):
+            conn.execute("LOAD FROM $rows RETURN *", parameters)
+    else:
+        conn.execute("LOAD FROM $rows RETURN *", parameters)
+
+    assert lock_held_at_destroy == [True]
+
+
+class _FakeCapiConnection(_FakeBackendConnection):
+    _query_timeout_ms = 0
+
+    def __init__(self, outcome: str) -> None:
+        super().__init__()
+        self.outcome = outcome
+
+    def execute(self, prepared: object, parameters: dict[str, object]) -> _FakeResult:
+        # A traceback would keep the statement alive through this frame.
+        del prepared
+        if self.outcome == "raises":
+            msg = "execute failed"
+            raise RuntimeError(msg)
+        return _FakeResult()
+
+    def drop_arrow_table(self, table_name: str) -> _FakeResult:
+        return _FakeResult()
+
+
+@pytest.mark.parametrize("outcome", ["returns", "raises"])
+def test_capi_uncached_statement_is_destroyed_under_the_cache_lock(
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    lock_held_at_destroy: list[bool] = []
+
+    class _TrackedStatement:
+        _prepared_statement = object()
+
+        def __del__(self) -> None:
+            lock_held_at_destroy.append(conn._prepared_cache_lock._is_owned())
+
+    def rewrite_scan(
+        self: lb.Connection, query: str, parameters: dict[str, object]
+    ) -> tuple[str, dict[str, object]]:
+        self._capi_scan_tables.add("__lbug_capi_scan_test")
+        rest = {key: value for key, value in parameters.items() if key != "rows"}
+        return query.replace("$rows", "__lbug_capi_scan_test"), rest
+
+    database = _FakeDatabase()
+    database._use_pybind_backend = False
+    monkeypatch.setattr(
+        lb.Connection,
+        "init_connection",
+        lambda self: setattr(self, "_connection", _FakeCapiConnection(outcome)),
+    )
+    monkeypatch.setattr(lb.Connection, "_using_pybind_backend", lambda self: False)
+    monkeypatch.setattr(lb.Connection, "_rewrite_capi_python_scan", rewrite_scan)
+    monkeypatch.setattr(
+        lb.Connection, "_should_use_pybind_for_scan", lambda self, *_: False
+    )
+    monkeypatch.setattr(lb.Connection, "_prepare", lambda self, *_: _TrackedStatement())
+    conn = lb.Connection(database)
+
+    query = "LOAD FROM $rows WHERE v >= $low RETURN count(*)"
+    parameters = {"rows": object(), "low": 5}
+    if outcome == "raises":
+        with pytest.raises(RuntimeError, match="execute failed"):
+            conn.execute(query, parameters)
+    else:
+        conn.execute(query, parameters)
+
+    assert lock_held_at_destroy == [True]
+    assert conn._pybind_implicit_prepared_cache == {}
