@@ -7,6 +7,7 @@ import textwrap
 
 import ladybug as lb
 import pytest
+from type_aliases import ConnDB
 
 # A call that waits for the connection while holding the GIL deadlocks against a
 # DataFrame scan on another thread, so each scenario runs in its own interpreter.
@@ -114,13 +115,7 @@ PYBIND_ONLY = {"get_num_nodes", "get_num_rels", "get_all_edges_for_torch_geometr
 
 
 def _using_pybind_backend() -> bool:
-    db = lb.Database(":memory:")
-    conn = lb.Connection(db)
-    try:
-        return conn._using_pybind_backend()
-    finally:
-        conn.close()
-        db.close()
+    return lb.Database(":memory:", lazy_init=True)._use_pybind_backend
 
 
 @pytest.mark.parametrize("call", sorted(CALLS))
@@ -145,12 +140,13 @@ def test_call_does_not_block_a_dataframe_scan(call: str) -> None:
     assert counts["calls"] > 0, counts
 
 
-def test_edges_for_torch_geometric_need_room_for_every_edge() -> None:
+def test_edges_for_torch_geometric_need_room_for_every_edge(
+    conn_db_in_mem: ConnDB,
+) -> None:
     if not _using_pybind_backend():
         pytest.skip("get_all_edges_for_torch_geometric is a pybind connection method")
     np = pytest.importorskip("numpy")
-    db = lb.Database(":memory:")
-    conn = lb.Connection(db)
+    conn, _ = conn_db_in_mem
     conn.execute("CREATE NODE TABLE person(id INT64 PRIMARY KEY)")
     conn.execute("CREATE REL TABLE knows(FROM person TO person)")
     conn.execute("UNWIND range(1, 3) AS i CREATE (:person {id: i})")
@@ -164,8 +160,6 @@ def test_edges_for_torch_geometric_need_room_for_every_edge() -> None:
         conn._connection.get_all_edges_for_torch_geometric(
             edges, "person", "knows", "person", 2
         )
-    conn.close()
-    db.close()
 
 
 GRAPH = """
