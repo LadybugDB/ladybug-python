@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 
@@ -39,6 +40,9 @@ struct PyDatabaseState {
 struct PyConnectionState {
     std::shared_ptr<PyDatabaseState> database;
     std::unique_ptr<lbug::main::StorageDriver> storageDriver;
+    // StorageDriver runs BEGIN, a read and COMMIT as separate statements on one context, so
+    // calls from threads that released the GIL must not overlap.
+    std::mutex storageMtx;
     std::unique_ptr<lbug::main::Connection> conn;
     std::unordered_map<std::string, py::object> arrowTableRefs;
 
