@@ -46,6 +46,10 @@ struct PyConnectionState {
     std::mutex storageMtx;
     std::unique_ptr<lbug::main::Connection> conn;
     std::unordered_map<std::string, py::object> arrowTableRefs;
+    // Held from an Arrow table's create or drop in the engine until arrowTableRefs is updated, so
+    // the updates land in the engine's order. Locked only with the GIL released, and no Python code
+    // runs while it is held: a replaced or dropped entry is released after the unlock.
+    std::mutex arrowTableMtx;
 
     ~PyConnectionState() { closeNative(); }
 
