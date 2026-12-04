@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <mutex>
 #include <utility>
 
 #ifndef _WIN32
@@ -18,6 +19,7 @@
 #include "common/constants.h"
 #include "common/exception/not_implemented.h"
 #include "common/exception/runtime.h"
+#include "common/finally_wrapper.h"
 #include "common/json_utils.h"
 #include "common/types/json_type.h"
 #include "common/types/uuid.h"
@@ -56,7 +58,7 @@ void PyConnection::initialize(py::handle& m) {
         .def("get_num_nodes", &PyConnection::getNumNodes, py::arg("node_name"))
         .def("get_num_rels", &PyConnection::getNumRels, py::arg("rel_name"))
         .def("get_all_edges_for_torch_geometric", &PyConnection::getAllEdgesForTorchGeometric,
-            py::arg("np_array"), py::arg("src_table_name"), py::arg("rel_name"),
+            py::arg("np_array").noconvert(), py::arg("src_table_name"), py::arg("rel_name"),
             py::arg("dst_table_name"), py::arg("query_batch_size"))
         .def("create_function", &PyConnection::createScalarFunction, py::arg("name"),
             py::arg("udf"), py::arg("params_type"), py::arg("return_value"),
@@ -361,41 +363,85 @@ void PyConnection::setMaxNumThreadForExec(uint64_t numThreads) {
 // prepare() returns.
 PyPreparedStatement PyConnection::prepare(const std::string& query, const py::dict& parameters) {
     auto& stateRef = refState();
+    auto keepAlive = state;
     auto params = transformPythonParameters(parameters, &stateRef.ref());
-    auto preparedStatement = stateRef.ref().prepareWithParams(query, std::move(params));
+    std::unique_ptr<main::PreparedStatement> preparedStatement;
+    {
+        py::gil_scoped_release release;
+        preparedStatement = stateRef.ref().prepareWithParams(query, std::move(params));
+    }
     PyPreparedStatement pyPreparedStatement;
     pyPreparedStatement.state = std::make_shared<PyPreparedStatementState>();
-    pyPreparedStatement.state->connection = state;
+    pyPreparedStatement.state->connection = keepAlive;
     pyPreparedStatement.state->preparedStatement = std::move(preparedStatement);
     return pyPreparedStatement;
 }
 
+// Not a call_guard: the connection state is pinned before the GIL is released, as in execute().
 uint64_t PyConnection::getNumNodes(const std::string& nodeName) {
-    return refState().storage().getNumNodes(nodeName);
+    auto& stateRef = refState();
+    auto keepAlive = state;
+    py::gil_scoped_release release;
+    std::lock_guard lock{stateRef.storageMtx};
+    return stateRef.storage().getNumNodes(nodeName);
 }
 
 uint64_t PyConnection::getNumRels(const std::string& relName) {
-    return refState().storage().getNumRels(relName);
+    auto& stateRef = refState();
+    auto keepAlive = state;
+    py::gil_scoped_release release;
+    std::lock_guard lock{stateRef.storageMtx};
+    return stateRef.storage().getNumRels(relName);
 }
 
-void PyConnection::getAllEdgesForTorchGeometric(py::array_t<int64_t>& npArray,
+// np_array is not converted: the edges are written into the caller's array, not a copy.
+void PyConnection::getAllEdgesForTorchGeometric(py::array_t<int64_t, py::array::c_style>& npArray,
     const std::string& srcTableName, const std::string& relName, const std::string& dstTableName,
     size_t queryBatchSize) {
+    if (queryBatchSize == 0) {
+        throw RuntimeException("The query batch size must be positive.");
+    }
+    if (!npArray.writeable()) {
+        throw RuntimeException("The edge array is read-only.");
+    }
     auto& stateRef = refState();
+    auto keepAlive = state;
+    auto bufferInfo = npArray.request(true /*writable*/);
+    auto buffer = (int64_t*)bufferInfo.ptr;
+    py::gil_scoped_release release;
+    std::lock_guard lock{stateRef.storageMtx};
+
+    auto numDstNodes = stateRef.storage().getNumNodes(dstTableName);
+    auto numRels = stateRef.storage().getNumRels(relName);
     // Get the number of nodes in the dst table for batching.
-    auto numDstNodes = getNumNodes(dstTableName);
     uint64_t batches = numDstNodes / queryBatchSize;
     if (numDstNodes % queryBatchSize != 0) {
         batches += 1;
     }
-    auto numRels = getNumRels(relName);
+    if (bufferInfo.size < 0 || static_cast<uint64_t>(bufferInfo.size) < 2 * numRels) {
+        throw RuntimeException(std::format("The edge array has {} values; {} needs {}.",
+            bufferInfo.size, relName, 2 * numRels));
+    }
+    // Each batch is its own transaction, so edges committed after the count must not overflow.
+    uint64_t numWritten = 0;
+    auto claim = [&](uint64_t numEdges) {
+        if (numEdges > numRels - numWritten) {
+            throw RuntimeException(std::format(
+                "Relationships were added to {} while its edges were fetched.", relName));
+        }
+        numWritten += numEdges;
+    };
 
-    auto bufferInfo = npArray.request();
-    auto buffer = (int64_t*)bufferInfo.ptr;
-
-    // Set the number of threads to 1 for fetching edges to ensure ordering.
+    // Each batch runs on 1 thread to keep the edges in order; the setting is repeated per batch
+    // since another thread can change it in between (a change landing just before the execute
+    // still wins). The restore runs before `release` takes the GIL back, since it waits for the
+    // connection.
     auto numThreadsForExec = stateRef.ref().getMaxNumThreadForExec();
-    stateRef.ref().setMaxNumThreadForExec(1);
+    FinallyWrapper restoreNumThreads{[&] {
+        try {
+            stateRef.ref().setMaxNumThreadForExec(numThreadsForExec);
+        } catch (...) {} // NOLINT: a throw from a destructor would terminate the process.
+    }};
     auto query = std::format("MATCH (a:{})-[:{}]->(b:{}) WHERE offset(id(b)) >= "
                              "$s AND offset(id(b)) < "
                              "$e RETURN offset(id(a)), offset(id(b))",
@@ -411,6 +457,7 @@ void PyConnection::getAllEdgesForTorchGeometric(py::array_t<int64_t>& npArray,
         std::unordered_map<std::string, std::unique_ptr<Value>> parameters;
         parameters["s"] = std::make_unique<Value>(start);
         parameters["e"] = std::make_unique<Value>(end);
+        stateRef.ref().setMaxNumThreadForExec(1);
         auto result =
             stateRef.ref().executeWithParams(preparedStatement.get(), std::move(parameters));
         if (!result->isSuccess()) {
@@ -423,6 +470,7 @@ void PyConnection::getAllEdgesForTorchGeometric(py::array_t<int64_t>& npArray,
             for (auto i = 0u; i < table.getNumTuples(); ++i) {
                 auto tuple = table.getTuple(i);
                 auto overflowValue = (overflow_value_t*)(tuple + tableSchema->getColOffset(1));
+                claim(overflowValue->numElements);
                 for (auto j = 0u; j < overflowValue->numElements; ++j) {
                     srcBuffer[j] = *(int64_t*)(tuple + tableSchema->getColOffset(0));
                 }
@@ -436,6 +484,7 @@ void PyConnection::getAllEdgesForTorchGeometric(py::array_t<int64_t>& npArray,
             for (auto i = 0u; i < table.getNumTuples(); ++i) {
                 auto tuple = table.getTuple(i);
                 auto overflowValue = (overflow_value_t*)(tuple + tableSchema->getColOffset(0));
+                claim(overflowValue->numElements);
                 for (auto j = 0u; j < overflowValue->numElements; ++j) {
                     srcBuffer[j] = ((int64_t*)overflowValue->value)[j];
                 }
@@ -449,7 +498,6 @@ void PyConnection::getAllEdgesForTorchGeometric(py::array_t<int64_t>& npArray,
             throw std::runtime_error("Wrong result table schema.");
         }
     }
-    stateRef.ref().setMaxNumThreadForExec(numThreadsForExec);
 }
 
 bool PyConnection::isPandasDataframe(const py::handle& object) {
@@ -1196,22 +1244,32 @@ static ExportedArrowTable exportArrowTable(py::object arrowTable) {
 std::unique_ptr<PyQueryResult> PyConnection::createArrowTable(const std::string& tableName,
     py::object arrowTable) {
     auto& stateRef = refState();
+    auto keepAlive = state;
     py::gil_scoped_acquire acquire;
 
     auto exported = exportArrowTable(std::move(arrowTable));
-    auto result = ArrowTableSupport::createViewFromArrowTable(stateRef.ref(), tableName,
-        std::move(exported.schema), std::move(exported.arrays));
-    if (result.queryResult && result.queryResult->isSuccess()) {
-        stateRef.arrowTableRefs[tableName] = std::move(exported.keepAlive);
+    ArrowTableCreationResult result;
+    py::object replaced;
+    std::unique_lock arrowLock{stateRef.arrowTableMtx, std::defer_lock};
+    {
+        py::gil_scoped_release release;
+        arrowLock.lock();
+        result = ArrowTableSupport::createViewFromArrowTable(stateRef.ref(), tableName,
+            std::move(exported.schema), std::move(exported.arrays));
     }
+    if (result.queryResult && result.queryResult->isSuccess()) {
+        replaced = std::exchange(stateRef.arrowTableRefs[tableName], std::move(exported.keepAlive));
+    }
+    arrowLock.unlock();
 
-    return checkAndWrapQueryResult(result.queryResult, state);
+    return checkAndWrapQueryResult(result.queryResult, keepAlive);
 }
 
 std::unique_ptr<PyQueryResult> PyConnection::createArrowRelTable(const std::string& tableName,
     py::object arrowTable, const std::string& srcTableName, const std::string& dstTableName,
     const std::string& layout, py::object indptrTable, const std::string& dstColName) {
     auto& stateRef = refState();
+    auto keepAliveState = state;
     py::gil_scoped_acquire acquire;
 
     auto layoutUpper = layout;
@@ -1222,19 +1280,26 @@ std::unique_ptr<PyQueryResult> PyConnection::createArrowRelTable(const std::stri
     ArrowTableCreationResult result;
     py::list keepAlive;
     keepAlive.append(exported.keepAlive);
+    ExportedArrowTable exportedIndptr;
+    py::object replaced;
+    std::unique_lock arrowLock{stateRef.arrowTableMtx, std::defer_lock};
 
     if (layoutUpper == "FLAT") {
         if (!py::none().is(indptrTable)) {
             throw RuntimeException("indptr_table is only valid for CSR Arrow relationship tables");
         }
+        py::gil_scoped_release release;
+        arrowLock.lock();
         result = ArrowTableSupport::createRelTableFromArrowTable(stateRef.ref(), tableName,
             srcTableName, dstTableName, std::move(exported.schema), std::move(exported.arrays));
     } else if (layoutUpper == "CSR") {
         if (py::none().is(indptrTable)) {
             throw RuntimeException("indptr_table is required for CSR Arrow relationship tables");
         }
-        auto exportedIndptr = exportArrowTable(std::move(indptrTable));
+        exportedIndptr = exportArrowTable(std::move(indptrTable));
         keepAlive.append(exportedIndptr.keepAlive);
+        py::gil_scoped_release release;
+        arrowLock.lock();
         result = ArrowTableSupport::createRelTableFromArrowCSR(stateRef.ref(), tableName,
             srcTableName, dstTableName, std::move(exported.schema), std::move(exported.arrays),
             std::move(exportedIndptr.schema), std::move(exportedIndptr.arrays), dstColName);
@@ -1242,17 +1307,27 @@ std::unique_ptr<PyQueryResult> PyConnection::createArrowRelTable(const std::stri
         throw RuntimeException("Arrow relationship table layout must be FLAT or CSR");
     }
     if (result.queryResult && result.queryResult->isSuccess()) {
-        stateRef.arrowTableRefs[tableName] = std::move(keepAlive);
+        replaced = std::exchange(stateRef.arrowTableRefs[tableName], std::move(keepAlive));
     }
+    arrowLock.unlock();
 
-    return checkAndWrapQueryResult(result.queryResult, state);
+    return checkAndWrapQueryResult(result.queryResult, keepAliveState);
 }
 
 std::unique_ptr<PyQueryResult> PyConnection::dropArrowTable(const std::string& tableName) {
     auto& stateRef = refState();
-    auto result = ArrowTableSupport::unregisterArrowTable(stateRef.ref(), tableName);
-    if (result && result->isSuccess()) {
-        stateRef.arrowTableRefs.erase(tableName);
+    auto keepAlive = state;
+    std::unique_ptr<QueryResult> result;
+    decltype(stateRef.arrowTableRefs)::node_type dropped;
+    std::unique_lock arrowLock{stateRef.arrowTableMtx, std::defer_lock};
+    {
+        py::gil_scoped_release release;
+        arrowLock.lock();
+        result = ArrowTableSupport::unregisterArrowTable(stateRef.ref(), tableName);
     }
-    return checkAndWrapQueryResult(result, state);
+    if (result && result->isSuccess()) {
+        dropped = stateRef.arrowTableRefs.extract(tableName);
+    }
+    arrowLock.unlock();
+    return checkAndWrapQueryResult(result, keepAlive);
 }

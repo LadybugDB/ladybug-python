@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 
@@ -39,8 +40,16 @@ struct PyDatabaseState {
 struct PyConnectionState {
     std::shared_ptr<PyDatabaseState> database;
     std::unique_ptr<lbug::main::StorageDriver> storageDriver;
+    // StorageDriver runs BEGIN, a read and COMMIT as separate statements on one context, and
+    // getAllEdgesForTorchGeometric changes the thread count until it returns, so calls from
+    // threads that released the GIL must not overlap.
+    std::mutex storageMtx;
     std::unique_ptr<lbug::main::Connection> conn;
     std::unordered_map<std::string, py::object> arrowTableRefs;
+    // Held from an Arrow table's create or drop in the engine until arrowTableRefs is updated, so
+    // the updates land in the engine's order. Locked only with the GIL released, and no Python code
+    // runs while it is held: a replaced or dropped entry is released after the unlock.
+    std::mutex arrowTableMtx;
 
     ~PyConnectionState() { closeNative(); }
 
