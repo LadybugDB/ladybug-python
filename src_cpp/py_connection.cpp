@@ -1242,14 +1242,18 @@ std::unique_ptr<PyQueryResult> PyConnection::createArrowTable(const std::string&
 
     auto exported = exportArrowTable(std::move(arrowTable));
     ArrowTableCreationResult result;
+    py::object replaced;
+    std::unique_lock arrowLock{stateRef.arrowTableMtx, std::defer_lock};
     {
         py::gil_scoped_release release;
+        arrowLock.lock();
         result = ArrowTableSupport::createViewFromArrowTable(stateRef.ref(), tableName,
             std::move(exported.schema), std::move(exported.arrays));
     }
     if (result.queryResult && result.queryResult->isSuccess()) {
-        stateRef.arrowTableRefs[tableName] = std::move(exported.keepAlive);
+        replaced = std::exchange(stateRef.arrowTableRefs[tableName], std::move(exported.keepAlive));
     }
+    arrowLock.unlock();
 
     return checkAndWrapQueryResult(result.queryResult, keepAlive);
 }
@@ -1269,21 +1273,26 @@ std::unique_ptr<PyQueryResult> PyConnection::createArrowRelTable(const std::stri
     ArrowTableCreationResult result;
     py::list keepAlive;
     keepAlive.append(exported.keepAlive);
+    ExportedArrowTable exportedIndptr;
+    py::object replaced;
+    std::unique_lock arrowLock{stateRef.arrowTableMtx, std::defer_lock};
 
     if (layoutUpper == "FLAT") {
         if (!py::none().is(indptrTable)) {
             throw RuntimeException("indptr_table is only valid for CSR Arrow relationship tables");
         }
         py::gil_scoped_release release;
+        arrowLock.lock();
         result = ArrowTableSupport::createRelTableFromArrowTable(stateRef.ref(), tableName,
             srcTableName, dstTableName, std::move(exported.schema), std::move(exported.arrays));
     } else if (layoutUpper == "CSR") {
         if (py::none().is(indptrTable)) {
             throw RuntimeException("indptr_table is required for CSR Arrow relationship tables");
         }
-        auto exportedIndptr = exportArrowTable(std::move(indptrTable));
+        exportedIndptr = exportArrowTable(std::move(indptrTable));
         keepAlive.append(exportedIndptr.keepAlive);
         py::gil_scoped_release release;
+        arrowLock.lock();
         result = ArrowTableSupport::createRelTableFromArrowCSR(stateRef.ref(), tableName,
             srcTableName, dstTableName, std::move(exported.schema), std::move(exported.arrays),
             std::move(exportedIndptr.schema), std::move(exportedIndptr.arrays), dstColName);
@@ -1291,8 +1300,9 @@ std::unique_ptr<PyQueryResult> PyConnection::createArrowRelTable(const std::stri
         throw RuntimeException("Arrow relationship table layout must be FLAT or CSR");
     }
     if (result.queryResult && result.queryResult->isSuccess()) {
-        stateRef.arrowTableRefs[tableName] = std::move(keepAlive);
+        replaced = std::exchange(stateRef.arrowTableRefs[tableName], std::move(keepAlive));
     }
+    arrowLock.unlock();
 
     return checkAndWrapQueryResult(result.queryResult, keepAliveState);
 }
@@ -1301,12 +1311,16 @@ std::unique_ptr<PyQueryResult> PyConnection::dropArrowTable(const std::string& t
     auto& stateRef = refState();
     auto keepAlive = state;
     std::unique_ptr<QueryResult> result;
+    decltype(stateRef.arrowTableRefs)::node_type dropped;
+    std::unique_lock arrowLock{stateRef.arrowTableMtx, std::defer_lock};
     {
         py::gil_scoped_release release;
+        arrowLock.lock();
         result = ArrowTableSupport::unregisterArrowTable(stateRef.ref(), tableName);
     }
     if (result && result->isSuccess()) {
-        stateRef.arrowTableRefs.erase(tableName);
+        dropped = stateRef.arrowTableRefs.extract(tableName);
     }
+    arrowLock.unlock();
     return checkAndWrapQueryResult(result, keepAlive);
 }
