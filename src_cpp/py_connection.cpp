@@ -402,14 +402,10 @@ void PyConnection::getAllEdgesForTorchGeometric(py::array_t<int64_t>& npArray,
     auto bufferInfo = npArray.request();
     auto buffer = (int64_t*)bufferInfo.ptr;
     py::gil_scoped_release release;
+    std::lock_guard lock{stateRef.storageMtx};
 
-    uint64_t numDstNodes = 0;
-    uint64_t numRels = 0;
-    {
-        std::lock_guard lock{stateRef.storageMtx};
-        numDstNodes = stateRef.storage().getNumNodes(dstTableName);
-        numRels = stateRef.storage().getNumRels(relName);
-    }
+    auto numDstNodes = stateRef.storage().getNumNodes(dstTableName);
+    auto numRels = stateRef.storage().getNumRels(relName);
     // Get the number of nodes in the dst table for batching.
     uint64_t batches = numDstNodes / queryBatchSize;
     if (numDstNodes % queryBatchSize != 0) {
