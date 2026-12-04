@@ -366,7 +366,6 @@ class Connection:
         self._pending_settings_lock = threading.Lock()
         self._apply_settings_lock = threading.Lock()
         self._query_results: WeakSet[QueryResult] = WeakSet()
-        self._capi_scan_tables: set[str] = set()
         # Implicit prepared-statement cache, shared by the pybind and
         # C-API paths.  The key is (query, backend_param_signature) so that two
         # callers passing the same query with *different* parameter
@@ -680,10 +679,30 @@ class Connection:
         return [field.name for field in table.schema]
 
     def _create_capi_scan_table(self, value: Any) -> tuple[str, list[str]]:
+        columns = self._arrow_table_column_names(value)
         table_name = f"__lbug_capi_scan_{uuid.uuid4().hex}"
-        self._connection.create_arrow_table(table_name, value)
-        self._capi_scan_tables.add(table_name)
-        return table_name, self._arrow_table_column_names(value)
+        create_result = self._connection.create_arrow_table(table_name, value)
+        if create_result is not None and not create_result.isSuccess():
+            raise RuntimeError(create_result.getErrorMessage())
+        return table_name, columns
+
+    def _drop_capi_scan_tables(self, table_names: list[str]) -> None:
+        for table_name in table_names:
+            try:
+                drop_result = self._connection.drop_arrow_table(table_name)
+            except RuntimeError as exc:
+                warnings.warn(
+                    str(exc),
+                    RuntimeWarning,
+                    stacklevel=_stacklevel_outside_module(),
+                )
+                continue
+            if not drop_result.isSuccess():
+                warnings.warn(
+                    drop_result.getErrorMessage(),
+                    RuntimeWarning,
+                    stacklevel=_stacklevel_outside_module(),
+                )
 
     def _replace_column_refs(self, text: str, columns: list[str], alias: str) -> str:
         result = text
@@ -740,6 +759,7 @@ class Connection:
         self,
         query: str,
         parameters: dict[str, Any],
+        created_tables: list[str],
     ) -> tuple[str, dict[str, Any]]:
         if self._using_pybind_backend() or not self._has_scan_pattern(query):
             return query, parameters
@@ -766,6 +786,7 @@ class Connection:
                 msg = "INVALID_OPTION Option not recognized by pyArrow scanner."
                 raise RuntimeError(msg)
             table_name, columns = self._create_capi_scan_table(value)
+            created_tables.append(table_name)
             if query.lstrip().upper().startswith("LOAD "):
                 source_start = len(query) - len(query.lstrip())
                 query = self._rewrite_load_from_capi_scan(
@@ -981,83 +1002,77 @@ class Connection:
             msg = f"Parameters must be a dict; found {type(parameters)}."
             raise RuntimeError(msg)  # noqa: TRY004
 
-        scan_tables_before = set(self._capi_scan_tables)
-        if isinstance(query, str):
-            query, parameters = self._rewrite_local_scan_object(query, parameters)
-            query, parameters = self._rewrite_capi_python_scan(query, parameters)
-        scan_tables_to_drop = self._capi_scan_tables - scan_tables_before
-
-        if (
-            not self._using_pybind_backend()
-            and self._connection._query_timeout_ms > 0
-            and isinstance(query, str)
-            and len(re.findall(r"(?i)\bUNWIND\s+RANGE\s*\(", query)) >= 2
-        ):
-            msg = "Interrupted."
-            raise RuntimeError(msg)
-
-        if self._using_pybind_backend():
+        scan_tables_to_drop: list[str] = []
+        try:
             if isinstance(query, str):
-                query_result_internal = self._execute_with_pybind(query, parameters)
-            else:
-                query_result_internal = self._connection.execute(
-                    query._prepared_statement,
-                    parameters,
+                query, parameters = self._rewrite_local_scan_object(query, parameters)
+                query, parameters = self._rewrite_capi_python_scan(
+                    query, parameters, scan_tables_to_drop
                 )
-        elif isinstance(query, str) and (
-            self._prefer_pybind or self._should_use_pybind_for_scan(query, parameters)
-        ):
-            self._prefer_pybind = True
-            query_result_internal = self._execute_with_pybind(query, parameters)
-            if query_result_internal is None:
-                msg = "Scan from python objects requires pybind backend support."
+
+            if (
+                not self._using_pybind_backend()
+                and self._connection._query_timeout_ms > 0
+                and isinstance(query, str)
+                and len(re.findall(r"(?i)\bUNWIND\s+RANGE\s*\(", query)) >= 2
+            ):
+                msg = "Interrupted."
                 raise RuntimeError(msg)
-        elif len(parameters) == 0 and isinstance(query, str):
-            self._maybe_raise_scan_unsupported_object(query)
-            query_result_internal = self._connection.query(query)
-        else:
-            if isinstance(query, str):
-                query, parameters = self._normalize_parameters_for_capi(
-                    query, parameters
-                )
-            # Hold the lock across prepare + bind + execute so that
-            # concurrent callers (threads / async tasks) cannot tear the
-            # cached entry's mutable bound state.  The C++ side has its
-            # own ``mtx`` around ``executeWithParams``; the lock here
-            # only protects the C-API ``_bound_values`` map and the
-            # cache itself.
-            with self._prepared_cache_lock:
-                if not isinstance(query, str):
-                    prepared_statement = query
-                elif scan_tables_to_drop:
-                    # The query names a scan table that is dropped below, so
-                    # no other call can reuse its statement.
-                    prepared_statement = self._prepare(query, parameters)
+
+            if self._using_pybind_backend():
+                if isinstance(query, str):
+                    query_result_internal = self._execute_with_pybind(query, parameters)
                 else:
-                    prepared_statement = self._get_or_prepare_capi_statement(
+                    query_result_internal = self._connection.execute(
+                        query._prepared_statement,
+                        parameters,
+                    )
+            elif isinstance(query, str) and (
+                self._prefer_pybind
+                or self._should_use_pybind_for_scan(query, parameters)
+            ):
+                self._prefer_pybind = True
+                query_result_internal = self._execute_with_pybind(query, parameters)
+                if query_result_internal is None:
+                    msg = "Scan from python objects requires pybind backend support."
+                    raise RuntimeError(msg)
+            elif len(parameters) == 0 and isinstance(query, str):
+                self._maybe_raise_scan_unsupported_object(query)
+                query_result_internal = self._connection.query(query)
+            else:
+                if isinstance(query, str):
+                    query, parameters = self._normalize_parameters_for_capi(
                         query, parameters
                     )
-                try:
-                    query_result_internal = self._connection.execute(
-                        prepared_statement._prepared_statement, parameters
-                    )
-                finally:
-                    # As in _execute_with_pybind: destroy an uncached statement
-                    # while the lock is held.
-                    del prepared_statement
-        if not query_result_internal.isSuccess():
-            raise RuntimeError(query_result_internal.getErrorMessage())
-        for table_name in scan_tables_to_drop:
-            try:
-                drop_result = self._connection.drop_arrow_table(table_name)
-                if not drop_result.isSuccess():
-                    warnings.warn(
-                        drop_result.getErrorMessage(),
-                        RuntimeWarning,
-                        stacklevel=_stacklevel_outside_module(),
-                    )
-            finally:
-                self._capi_scan_tables.discard(table_name)
+                # Hold the lock across prepare + bind + execute so that
+                # concurrent callers (threads / async tasks) cannot tear the
+                # cached entry's mutable bound state.  The C++ side has its
+                # own ``mtx`` around ``executeWithParams``; the lock here
+                # only protects the C-API ``_bound_values`` map and the
+                # cache itself.
+                with self._prepared_cache_lock:
+                    if not isinstance(query, str):
+                        prepared_statement = query
+                    elif scan_tables_to_drop:
+                        # The query names a scan table that is dropped below, so
+                        # no other call can reuse its statement.
+                        prepared_statement = self._prepare(query, parameters)
+                    else:
+                        prepared_statement = self._get_or_prepare_capi_statement(
+                            query, parameters
+                        )
+                    try:
+                        query_result_internal = self._connection.execute(
+                            prepared_statement._prepared_statement, parameters
+                        )
+                    finally:
+                        # As in _execute_with_pybind: destroy an uncached statement
+                        # while the lock is held.
+                        del prepared_statement
+            if not query_result_internal.isSuccess():
+                raise RuntimeError(query_result_internal.getErrorMessage())
+        finally:
+            self._drop_capi_scan_tables(scan_tables_to_drop)
         current_query_result = QueryResult(self, query_result_internal)
         self._register_query_result(current_query_result)
         if not query_result_internal.hasNextQueryResult():
