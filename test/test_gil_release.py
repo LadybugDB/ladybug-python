@@ -140,6 +140,15 @@ def test_call_does_not_block_a_dataframe_scan(call: str) -> None:
     assert counts["calls"] > 0, counts
 
 
+def _three_people_who_know_each_other(conn: lb.Connection) -> None:
+    conn.execute("CREATE NODE TABLE person(id INT64 PRIMARY KEY)")
+    conn.execute("CREATE REL TABLE knows(FROM person TO person)")
+    conn.execute("UNWIND range(1, 3) AS i CREATE (:person {id: i})")
+    conn.execute(
+        "MATCH (a:person), (b:person) WHERE a.id < b.id CREATE (a)-[:knows]->(b)"
+    )
+
+
 def test_edges_for_torch_geometric_need_room_for_every_edge(
     conn_db_in_mem: ConnDB,
 ) -> None:
@@ -147,12 +156,7 @@ def test_edges_for_torch_geometric_need_room_for_every_edge(
         pytest.skip("get_all_edges_for_torch_geometric is a pybind connection method")
     np = pytest.importorskip("numpy")
     conn, _ = conn_db_in_mem
-    conn.execute("CREATE NODE TABLE person(id INT64 PRIMARY KEY)")
-    conn.execute("CREATE REL TABLE knows(FROM person TO person)")
-    conn.execute("UNWIND range(1, 3) AS i CREATE (:person {id: i})")
-    conn.execute(
-        "MATCH (a:person), (b:person) WHERE a.id < b.id CREATE (a)-[:knows]->(b)"
-    )
+    _three_people_who_know_each_other(conn)
     edges = np.empty(4, dtype=np.int64)
     with pytest.raises(
         RuntimeError, match="The edge array has 4 values; knows needs 6"
@@ -160,6 +164,31 @@ def test_edges_for_torch_geometric_need_room_for_every_edge(
         conn._connection.get_all_edges_for_torch_geometric(
             edges, "person", "knows", "person", 2
         )
+
+
+def test_edges_for_torch_geometric_go_into_the_callers_array(
+    conn_db_in_mem: ConnDB,
+) -> None:
+    if not _using_pybind_backend():
+        pytest.skip("get_all_edges_for_torch_geometric is a pybind connection method")
+    np = pytest.importorskip("numpy")
+    conn, _ = conn_db_in_mem
+    _three_people_who_know_each_other(conn)
+    fetch = conn._connection.get_all_edges_for_torch_geometric
+    with pytest.raises(RuntimeError, match="The query batch size must be positive"):
+        fetch(np.empty(6, dtype=np.int64), "person", "knows", "person", 0)
+    # A converted copy would receive the edges instead of the caller's array.
+    with pytest.raises(TypeError):
+        fetch(np.empty(6, dtype=np.float64), "person", "knows", "person", 2)
+    with pytest.raises(TypeError):
+        fetch(np.empty(12, dtype=np.int64)[::2], "person", "knows", "person", 2)
+    read_only = np.empty(6, dtype=np.int64)
+    read_only.flags.writeable = False
+    with pytest.raises(RuntimeError, match="The edge array is read-only"):
+        fetch(read_only, "person", "knows", "person", 2)
+    edges = np.empty(6, dtype=np.int64)
+    fetch(edges, "person", "knows", "person", 2)
+    assert edges.tolist() == [0, 0, 1, 1, 2, 2]
 
 
 GRAPH = """

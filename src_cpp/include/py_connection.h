@@ -41,7 +41,7 @@ public:
 
     uint64_t getNumRels(const std::string& relName);
 
-    void getAllEdgesForTorchGeometric(py::array_t<int64_t>& npArray,
+    void getAllEdgesForTorchGeometric(py::array_t<int64_t, py::array::c_style>& npArray,
         const std::string& srcTableName, const std::string& relName,
         const std::string& dstTableName, size_t queryBatchSize);
 

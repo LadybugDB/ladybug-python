@@ -58,7 +58,7 @@ void PyConnection::initialize(py::handle& m) {
         .def("get_num_nodes", &PyConnection::getNumNodes, py::arg("node_name"))
         .def("get_num_rels", &PyConnection::getNumRels, py::arg("rel_name"))
         .def("get_all_edges_for_torch_geometric", &PyConnection::getAllEdgesForTorchGeometric,
-            py::arg("np_array"), py::arg("src_table_name"), py::arg("rel_name"),
+            py::arg("np_array").noconvert(), py::arg("src_table_name"), py::arg("rel_name"),
             py::arg("dst_table_name"), py::arg("query_batch_size"))
         .def("create_function", &PyConnection::createScalarFunction, py::arg("name"),
             py::arg("udf"), py::arg("params_type"), py::arg("return_value"),
@@ -394,12 +394,19 @@ uint64_t PyConnection::getNumRels(const std::string& relName) {
     return stateRef.storage().getNumRels(relName);
 }
 
-void PyConnection::getAllEdgesForTorchGeometric(py::array_t<int64_t>& npArray,
+// np_array is not converted: the edges are written into the caller's array, not a copy.
+void PyConnection::getAllEdgesForTorchGeometric(py::array_t<int64_t, py::array::c_style>& npArray,
     const std::string& srcTableName, const std::string& relName, const std::string& dstTableName,
     size_t queryBatchSize) {
+    if (queryBatchSize == 0) {
+        throw RuntimeException("The query batch size must be positive.");
+    }
+    if (!npArray.writeable()) {
+        throw RuntimeException("The edge array is read-only.");
+    }
     auto& stateRef = refState();
     auto keepAlive = state;
-    auto bufferInfo = npArray.request();
+    auto bufferInfo = npArray.request(true /*writable*/);
     auto buffer = (int64_t*)bufferInfo.ptr;
     py::gil_scoped_release release;
     std::lock_guard lock{stateRef.storageMtx};
