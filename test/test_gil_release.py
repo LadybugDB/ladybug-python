@@ -197,6 +197,31 @@ for t in threads:
 print(json.dumps({"results": sorted(set(results)), "calls": len(results)}))
 """
 
+# Each fetch sets the thread count per batch and restores it at the end, so two fetches on one
+# connection must not interleave.
+EDGES_FROM_TWO_THREADS = """
+conn._connection.set_max_threads_for_exec(5)
+num_values = 2 * conn._connection.get_num_rels("knows")
+deadline = time.monotonic() + 2
+fetches = []
+
+
+def fetch():
+    edges = np.empty(num_values, dtype=np.int64)
+    while time.monotonic() < deadline:
+        conn._connection.get_all_edges_for_torch_geometric(edges, "person", "knows", "person", 10)
+        fetches.append(1)
+
+
+threads = [threading.Thread(target=fetch) for _ in range(2)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+setting = conn.execute("CALL current_setting('threads') RETURN *").get_all()[0][0]
+print(json.dumps({"threads": setting, "fetches": len(fetches)}))
+"""
+
 # Edges committed by another connection between two batches must not be written
 # past the array, which is sized from the count taken before the fetch.
 EDGES_WHILE_ANOTHER_CONNECTION_INSERTS = """
@@ -251,6 +276,14 @@ def test_counts_from_two_threads_on_one_connection() -> None:
     counts = _run(COUNTS_FROM_TWO_THREADS)
     assert counts["results"] == [199, 200], counts
     assert counts["calls"] > 0, counts
+
+
+def test_edges_for_torch_geometric_from_two_threads_keep_the_thread_count() -> None:
+    if not _using_pybind_backend():
+        pytest.skip("get_all_edges_for_torch_geometric is a pybind connection method")
+    counts = _run(EDGES_FROM_TWO_THREADS)
+    assert counts["threads"] == "5", counts
+    assert counts["fetches"] > 0, counts
 
 
 def test_edges_for_torch_geometric_while_another_connection_inserts() -> None:
