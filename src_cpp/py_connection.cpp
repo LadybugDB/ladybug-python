@@ -434,8 +434,11 @@ void PyConnection::getAllEdgesForTorchGeometric(py::array_t<int64_t>& npArray,
     // still wins). The restore runs before `release` takes the GIL back, since it waits for the
     // connection.
     auto numThreadsForExec = stateRef.ref().getMaxNumThreadForExec();
-    FinallyWrapper restoreNumThreads{
-        [&] { stateRef.ref().setMaxNumThreadForExec(numThreadsForExec); }};
+    FinallyWrapper restoreNumThreads{[&] {
+        try {
+            stateRef.ref().setMaxNumThreadForExec(numThreadsForExec);
+        } catch (...) {} // NOLINT: a throw from a destructor would terminate the process.
+    }};
     auto query = std::format("MATCH (a:{})-[:{}]->(b:{}) WHERE offset(id(b)) >= "
                              "$s AND offset(id(b)) < "
                              "$e RETURN offset(id(a)), offset(id(b))",
