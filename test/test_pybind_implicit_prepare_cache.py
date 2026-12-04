@@ -341,9 +341,12 @@ def test_capi_uncached_statement_is_destroyed_under_the_cache_lock(
             lock_held_at_destroy.append(conn._prepared_cache_lock._is_owned())
 
     def rewrite_scan(
-        self: lb.Connection, query: str, parameters: dict[str, object]
+        self: lb.Connection,
+        query: str,
+        parameters: dict[str, object],
+        created_tables: list[str],
     ) -> tuple[str, dict[str, object]]:
-        self._capi_scan_tables.add("__lbug_capi_scan_test")
+        created_tables.append("__lbug_capi_scan_test")
         rest = {key: value for key, value in parameters.items() if key != "rows"}
         return query.replace("$rows", "__lbug_capi_scan_test"), rest
 
