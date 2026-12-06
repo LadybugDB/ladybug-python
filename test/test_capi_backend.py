@@ -190,6 +190,11 @@ def test_capi_scan_table_ownership_is_call_local_and_cleaned_up_on_raise(
     monkeypatch.setattr(
         lb.Connection, "_should_use_pybind_for_scan", lambda self, *_: False
     )
+    monkeypatch.setattr(
+        lb.Connection,
+        "_arrow_table_column_names",
+        lambda self, value: list(value.columns),
+    )
     conn = lb.Connection(database)  # type: ignore[arg-type]
     df = pd.DataFrame({"v": [1, 2, 3]})
 
