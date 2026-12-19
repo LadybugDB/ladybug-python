@@ -349,7 +349,7 @@ def test_to_arrow(conn_db_readonly: ConnDB) -> None:
                     "release_ns": (
                         datetime(2011, 8, 20, 11, 25, 30, 123456)
                         if return_type == "pl"
-                        else Timestamp("2011-08-20 11:25:30.123456")
+                        else Timestamp("2011-08-20 11:25:30.1234567")
                     ),
                     "release_ms": datetime(2011, 8, 20, 11, 25, 30, 123000),
                     "release_sec": datetime(2011, 8, 20, 11, 25, 30),
@@ -369,7 +369,7 @@ def test_to_arrow(conn_db_readonly: ConnDB) -> None:
                     "release_ns": (
                         datetime(2011, 2, 11, 16, 44, 22, 123456)
                         if return_type == "pl"
-                        else Timestamp("2011-02-11 16:44:22.123456")
+                        else Timestamp("2011-02-11 16:44:22.1234567")
                     ),
                     "release_ms": datetime(2011, 2, 11, 16, 44, 22, 123000),
                     "release_sec": datetime(2011, 2, 11, 16, 44, 22),
@@ -389,7 +389,7 @@ def test_to_arrow(conn_db_readonly: ConnDB) -> None:
                     "release_ns": (
                         datetime(2018, 11, 13, 13, 33, 11, 123456)
                         if return_type == "pl"
-                        else Timestamp("2018-11-13 13:33:11.123456")
+                        else Timestamp("2018-11-13 13:33:11.1234567")
                     ),
                     "release_ms": datetime(2018, 11, 13, 13, 33, 11, 123000),
                     "release_sec": datetime(2018, 11, 13, 13, 33, 11),
