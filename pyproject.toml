@@ -28,7 +28,7 @@ dev = [
     "black>=26.3.1",
     "ruff==0.15.19",
     "mypy==1.16.0",
-    "torch>=2.5.0",
+    "torch>=2.5.0,<2.16",
     "torch-geometric>=2.5.0",
     "pre-commit>=4.6.0",
 ]
