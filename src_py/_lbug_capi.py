@@ -1849,9 +1849,7 @@ class QueryResult:
                     ),
                     "Failed to read timestamp_ns",
                 )
-                return dt.datetime.fromtimestamp(
-                    int(out.value) / 1_000_000_000, tz=dt.UTC
-                ).replace(tzinfo=None)
+                return _to_datetime_from_micros(int(out.value) // 1000)
             if type_id == _LBUG_INTERVAL:
                 out = _LbugInterval()
                 _check_state(
