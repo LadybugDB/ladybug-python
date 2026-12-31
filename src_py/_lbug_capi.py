@@ -1592,6 +1592,8 @@ class QueryResult:
                 if all(isinstance(item, tuple) and len(item) == 2 for item in value):
                     return {key: normalize_object_value(val) for key, val in value}
                 return [normalize_object_value(item) for item in value]
+            if isinstance(value, pd.Timestamp):
+                return value.to_pydatetime(warn=False)
             if hasattr(value, "tolist") and type(value).__module__.startswith("numpy"):
                 return normalize_object_value(value.tolist())
             return value

@@ -183,7 +183,7 @@ def test_to_df(conn_db_readonly: ConnDB) -> None:
                 "stars": 2,
                 "views": 152,
                 "release": datetime.datetime(2011, 8, 20, 11, 25, 30),
-                "release_ns": Timestamp("2011-08-20 11:25:30.123456700"),
+                "release_ns": datetime.datetime(2011, 8, 20, 11, 25, 30, 123456),
                 "release_ms": datetime.datetime(2011, 8, 20, 11, 25, 30, 123000),
                 "release_sec": datetime.datetime(2011, 8, 20, 11, 25, 30),
                 "release_tz": datetime.datetime(
@@ -201,7 +201,7 @@ def test_to_df(conn_db_readonly: ConnDB) -> None:
                 "stars": 100,
                 "views": 10003,
                 "release": datetime.datetime(2011, 2, 11, 16, 44, 22),
-                "release_ns": Timestamp("2011-02-11 16:44:22.123456700"),
+                "release_ns": datetime.datetime(2011, 2, 11, 16, 44, 22, 123456),
                 "release_ms": datetime.datetime(2011, 2, 11, 16, 44, 22, 123000),
                 "release_sec": datetime.datetime(2011, 2, 11, 16, 44, 22),
                 "release_tz": datetime.datetime(
@@ -219,7 +219,7 @@ def test_to_df(conn_db_readonly: ConnDB) -> None:
                 "stars": 10,
                 "views": 982,
                 "release": datetime.datetime(2018, 11, 13, 13, 33, 11),
-                "release_ns": Timestamp("2018-11-13 13:33:11.123456700"),
+                "release_ns": datetime.datetime(2018, 11, 13, 13, 33, 11, 123456),
                 "release_ms": datetime.datetime(2018, 11, 13, 13, 33, 11, 123000),
                 "release_sec": datetime.datetime(2018, 11, 13, 13, 33, 11),
                 "release_tz": datetime.datetime(
